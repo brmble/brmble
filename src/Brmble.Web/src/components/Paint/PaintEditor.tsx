@@ -33,6 +33,7 @@ export function PaintEditor({ sessionId, paintApi, snapshot, previews = [], curr
   const pendingLocalCommitIdsRef = useRef<Set<string>>(new Set());
   const pendingLocalStrokesRef = useRef<Map<string, PaintStrokeInput>>(new Map());
   const pendingCommitsRef = useRef<Set<Promise<boolean>>>(new Set());
+  const pendingMutationsRef = useRef<Set<Promise<boolean>>>(new Set());
   const savingRef = useRef(false);
   const cancelledLocalPreviewIdsRef = useRef<Set<string>>(new Set());
   const generationRef = useRef(snapshot.generation);
@@ -240,8 +241,11 @@ export function PaintEditor({ sessionId, paintApi, snapshot, previews = [], curr
     try {
       let png = savePngRef.current;
       if (!png) {
+        const pendingMutations = [...pendingMutationsRef.current];
         const commits = await Promise.all([...pendingCommitsRef.current]);
         if (commits.some(success => !success)) throw new Error('A stroke could not be saved. Please try again.');
+        const mutations = await Promise.all(pendingMutations);
+        if (mutations.some(success => !success)) throw new Error('An edit could not be applied. Please try again.');
         const latest = await paintApi.getSnapshot(sessionId);
         if (latest.status !== 'active') throw new Error('This paint session is no longer active.');
         png = await composePaintPng(imageRef.current, imageRef.current.naturalWidth, imageRef.current.naturalHeight, latest.strokes);
@@ -260,7 +264,18 @@ export function PaintEditor({ sessionId, paintApi, snapshot, previews = [], curr
 
   const runMutation = (operation: () => Promise<unknown> | void, fallback: string) => {
     setError(null);
-    void Promise.resolve(operation()).catch(reason => setError(reason instanceof Error ? reason.message : fallback));
+    let request: Promise<unknown> | void;
+    try {
+      request = operation();
+    } catch (reason) {
+      request = Promise.reject(reason);
+    }
+    const mutation = Promise.resolve(request).then(() => true, reason => {
+      setError(reason instanceof Error ? reason.message : fallback);
+      return false;
+    });
+    pendingMutationsRef.current.add(mutation);
+    void mutation.then(() => pendingMutationsRef.current.delete(mutation));
   };
 
   return (

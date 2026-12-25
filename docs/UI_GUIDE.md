@@ -229,6 +229,12 @@ the user cannot start paint **or** a paint session is already active; wrap the d
 The paint editor uses the standard button classes: Undo is `btn-secondary`, Clear and End are
 `btn-danger`, and Save to chat is `btn-primary`. Every action button uses `type="button"`.
 
+Show the inline `role="status"` live preview unavailable notice when sending a preview fails.
+It remains visible until a later preview succeeds. Drawing can continue and finished strokes can
+still be sent. After a save captures an image but posting fails, show the drawing paused status
+notice. Retrying posts the captured image and ends the session. Later strokes from other
+participants are excluded from that image.
+
 Paint colors are a deliberate exception to the theme-color rule: swatches display the exact,
 fixed palette value sent with the stroke so collaborators see the color that will be drawn.
 Set each swatch's `--paint-swatch-color` from `PAINT_COLORS` and use that property for its

@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { PaintEditor, PAINT_PREVIEW_THROTTLE_MS } from './PaintEditor';
 import type { PaintSessionSnapshot } from '../../types/paint';
+import * as paintCanvas from '../../utils/paintCanvas';
 
 const activeSnapshot: PaintSessionSnapshot = {
   sessionId: 'session-1', channelId: 5, hostUserId: 1, status: 'active', expiresAt: '',
@@ -453,6 +454,36 @@ describe('PaintEditor', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Save to chat' }));
     rejectCommit(new Error('offline'));
     expect(await screen.findByRole('alert')).toHaveTextContent('A stroke could not be saved');
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('composes the fetched snapshot strokes when saving', async () => {
+    const strokes: PaintSessionSnapshot['strokes'] = [{
+      id: 'remote-stroke', authorUserId: 2, authorMatrixUserId: '@two:server', sequence: 1,
+      active: true, correlationId: 'remote', generation: 0, tool: 'pen', color: '#111827', width: 2,
+      points: [{ x: 0.1, y: 0.2 }, { x: 0.7, y: 0.8 }],
+    }];
+    const paintApi = { ...fakePaintApi(), getSnapshot: vi.fn().mockResolvedValue({ ...activeSnapshot, strokes }) };
+    const compose = vi.spyOn(paintCanvas, 'composePaintPng').mockResolvedValue(new Blob(['composed']));
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    await renderLoadedEditor(onSave, paintApi);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Save to chat' }));
+
+    expect(compose).toHaveBeenCalledWith(expect.any(HTMLImageElement), 100, 100, strokes);
+    expect(onSave).toHaveBeenCalledOnce();
+  });
+
+  it('does not compose or save an ended session', async () => {
+    const paintApi = { ...fakePaintApi(), getSnapshot: vi.fn().mockResolvedValue({ ...activeSnapshot, status: 'ended' }) };
+    const compose = vi.spyOn(paintCanvas, 'composePaintPng');
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    await renderLoadedEditor(onSave, paintApi);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Save to chat' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('This paint session is no longer active.');
+    expect(compose).not.toHaveBeenCalled();
     expect(onSave).not.toHaveBeenCalled();
   });
 
