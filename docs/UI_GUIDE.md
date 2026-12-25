@@ -217,6 +217,10 @@ Rules:
 
 Reference: `components/Paint/`
 
+The editor supplies `--paint-aspect-ratio` from the decoded image dimensions so CSS can fit
+the canvas to the available pane without distorting it. This image-dependent value is an inline
+style exception scoped to `PaintEditor`; the layout itself stays in CSS.
+
 Collaborative paint opens above channel chat and keeps the chat pane mounted. The header entry
 point is an icon-only `btn btn-ghost btn-icon` using the `palette` icon. It is disabled whenever
 the user cannot start paint **or** a paint session is already active; wrap the disabled button in
@@ -224,6 +228,12 @@ the user cannot start paint **or** a paint session is already active; wrap the d
 
 The paint editor uses the standard button classes: Undo is `btn-secondary`, Clear and End are
 `btn-danger`, and Save to chat is `btn-primary`. Every action button uses `type="button"`.
+
+Show the inline `role="status"` live preview unavailable notice when sending a preview fails.
+It remains visible until a later preview succeeds. Drawing can continue and finished strokes can
+still be sent. After a save captures an image but posting fails, show the drawing paused status
+notice. Retrying posts the captured image and ends the session. Later strokes from other
+participants are excluded from that image.
 
 Paint colors are a deliberate exception to the theme-color rule: swatches display the exact,
 fixed palette value sent with the stroke so collaborators see the color that will be drawn.
