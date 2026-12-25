@@ -24,6 +24,8 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
     private readonly ISpectatorLifecycle _spectators;
     private readonly ILogger<MumbleServerCallback> _logger;
     private readonly ConcurrentDictionary<int, MumbleUser> _knownUsers = new();
+    // Connected sessions whose identity could not be established yet; retried on reconciliation.
+    private readonly ConcurrentDictionary<int, byte> _unidentifiedSessions = new();
     private MumbleServer.ServerPrx? _serverProxy;
 
     public MumbleServerCallback(
@@ -143,10 +145,25 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
         if (initialChannelId.HasValue)
             _channelMembership.Update(user.SessionId, initialChannelId.Value);
 
+        await IdentifyUserAsync(user);
+    }
+
+    private async Task IdentifyUserAsync(MumbleUser user)
+    {
+        _unidentifiedSessions.TryRemove(user.SessionId, out _);
+
         // Try cert-based resolution — await so handlers see the cert hash
         var enriched = await TryResolveCertAsync(user);
 
-        await Task.WhenAll(_handlers.Select(h => h.OnUserConnected(enriched)));
+        try
+        {
+            await Task.WhenAll(_handlers.Select(h => h.OnUserConnected(enriched)));
+        }
+        catch
+        {
+            _unidentifiedSessions[user.SessionId] = 0;
+            throw;
+        }
 
         // Attempt to fetch Mumble user texture (avatar) for registered users
         if (_serverProxy is not null && user.SessionId > 0)
@@ -174,6 +191,7 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
     public async Task DispatchUserDisconnected(MumbleUser user)
     {
         _knownUsers.TryRemove(user.SessionId, out _);
+        _unidentifiedSessions.TryRemove(user.SessionId, out _);
         IReadOnlyList<string> stoppedRooms = [];
 
         // Ahead of every destructive step below: the session mapping and channel membership
@@ -408,6 +426,15 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
                     () => DispatchUserStateChanged(ToMumbleUser(state), state.channel), nameof(ReconcileUsersAsync))
                 : Task.CompletedTask;
         }));
+
+        // Without an identity there is no session mapping, and the user is refused everywhere.
+        // Users added just above are left for the next poll if their lookup failed.
+        await Task.WhenAll(users.Values
+            .Where(state => before.ContainsKey(state.session)
+                && _knownUsers.ContainsKey(state.session)
+                && _unidentifiedSessions.ContainsKey(state.session))
+            .Select(state => SafeDispatch(
+                () => IdentifyUserAsync(ToMumbleUser(state)), nameof(ReconcileUsersAsync))));
     }
 
     /// <summary>
@@ -441,6 +468,7 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "getCertificateListAsync failed for session {Session}", user.SessionId);
+            _unidentifiedSessions[user.SessionId] = 0;
             return user;
         }
     }

@@ -502,6 +502,44 @@ public class MumbleServerCallbackTests
     }
 
     [TestMethod]
+    public async Task ReconcileUsers_CertificateLookupFailedEarlier_IdentifiesUserOnceItSucceeds()
+    {
+        var hashes = new List<string>();
+        var handler = new Mock<IMumbleEventHandler>();
+        handler.Setup(h => h.OnUserConnected(It.IsAny<MumbleUser>()))
+            .Callback((MumbleUser u) => hashes.Add(u.CertHash)).Returns(Task.CompletedTask);
+        var callback = CreateCallback([handler.Object], channelMembership: new ChannelMembershipService());
+        var proxy = new Mock<MumbleServer.ServerPrx>();
+        proxy.SetupSequence(p => p.getCertificateListAsync(42, It.IsAny<Dictionary<string, string>?>(),
+                It.IsAny<IProgress<bool>?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("transient"))
+            .ReturnsAsync([[1, 2, 3]]);
+        callback.SetServerProxy(proxy.Object);
+        var users = MumbleUsers((42, "Alice", 5));
+
+        for (var poll = 0; poll < 3; poll++)
+            await callback.ReconcileUsersAsync(callback.CaptureKnownSessions(), users);
+
+        CollectionAssert.AreEqual(new[] { "", CertificateHasher.HashDer([1, 2, 3]) }, hashes);
+    }
+
+    [TestMethod]
+    public async Task ReconcileUsers_ConnectHandlerFailedEarlier_IsRetriedUntilItSucceeds()
+    {
+        var handler = new Mock<IMumbleEventHandler>();
+        handler.SetupSequence(h => h.OnUserConnected(It.IsAny<MumbleUser>()))
+            .ThrowsAsync(new InvalidOperationException("transient"))
+            .Returns(Task.CompletedTask);
+        var callback = CreateCallback([handler.Object], channelMembership: new ChannelMembershipService());
+        var users = MumbleUsers((42, "Alice", 5));
+
+        for (var poll = 0; poll < 3; poll++)
+            await callback.ReconcileUsersAsync(callback.CaptureKnownSessions(), users);
+
+        handler.Verify(h => h.OnUserConnected(It.IsAny<MumbleUser>()), Times.Exactly(2));
+    }
+
+    [TestMethod]
     public async Task DiscardAllSessions_LetsTheReissuedSessionIdGetATokenAgain()
     {
         var tracker = new LiveKitParticipantTracker();
