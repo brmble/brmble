@@ -1351,6 +1351,16 @@ Retro Terminal (`retro-terminal.css`) breaks several assumptions that other them
 
 ## 7. Interaction States
 
+### Chat Message Delivery
+
+Pending and failed sends are shown inside the existing `MessageBubble`:
+
+- Pending bubbles use `message-bubble--pending` at reduced opacity (`0.6`) and show the inline `Sending…` label.
+- Failed bubbles show the `Failed to send` overlay with a `Dismiss` action. Keep the error text visible alongside the action so failure is not conveyed by color alone.
+- Keep the inline send label as ordinary readable text. Do not make every pending bubble a separate live region; concurrent sends would cause repeated screen-reader announcements. The label remains available when reading the message history.
+
+Reuse these states and styles for chat delivery feedback rather than introducing a notification or another message component.
+
 ### Hover
 
 - Background: use `--bg-hover` / `--bg-hover-light` / `--bg-hover-strong` for background changes

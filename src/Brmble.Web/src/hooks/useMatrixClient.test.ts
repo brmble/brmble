@@ -38,6 +38,7 @@ const mockClient = {
   sendMessage: vi.fn().mockResolvedValue({ event_id: '$sent-event' }),
   makeTxnId: vi.fn().mockReturnValue('txn-1'),
   sendEvent: vi.fn().mockResolvedValue({ event_id: '$sent-event' }),
+  cancelPendingEvent: vi.fn(),
   sendTyping: vi.fn().mockResolvedValue(undefined),
   redactEvent: vi.fn().mockResolvedValue(undefined),
   mxcUrlToHttp: vi.fn((url: string) => url.replace('mxc://', 'https://matrix.example.com/_matrix/media/v3/download/')),
@@ -66,6 +67,7 @@ vi.mock('matrix-js-sdk', () => ({
   RoomStateEvent: { Members: 'RoomState.members' },
   ClientEvent: { Sync: 'sync', AccountData: 'accountData' },
   EventType: { RoomMessage: 'm.room.message', Direct: 'm.direct', RoomRedaction: 'm.room.redaction', Reaction: 'm.reaction' },
+  EventStatus: { NOT_SENT: 'not_sent' },
   MsgType: { Text: 'm.text' },
   RelationType: { Annotation: 'm.annotation' },
   Preset: { TrustedPrivateChat: 'trusted_private_chat' },
@@ -213,6 +215,26 @@ describe('useMatrixClient', () => {
     expect(result.current.activeMessages).toEqual([expect.objectContaining({ id: '$missed' })]);
   });
 
+  it('preserves displayed channel history and adds backfill after sync recovery', async () => {
+    let events = [fakeRoomMessage('$before-outage', '@alice:test', 'older visible history', 1000)];
+    const room = { roomId: '!room:example.com', getMember: () => undefined, getMembers: () => [], getLiveTimeline: () => ({ getEvents: () => events }) };
+    mockClient.getRoom.mockReturnValue(room);
+    mockClient.scrollback.mockImplementation(async () => {
+      events = [fakeRoomMessage('$backfill', '@alice:test', 'recovered context', 2000), ...events];
+    });
+    const { result } = renderHook(() => useMatrixClient(creds), { wrapper });
+    const onSync = mockClient.on.mock.calls.find(c => c[0] === 'sync')?.[1];
+    act(() => { result.current.setActiveChannel('42'); onSync('RECONNECTING'); });
+
+    events = [fakeRoomMessage('$after-gap', '@alice:test', 'new timeline event', 3000)];
+    await act(async () => { onSync('SYNCING'); await Promise.resolve(); });
+
+    expect(mockClient.scrollback).toHaveBeenCalledWith(room, 50);
+    expect(result.current.activeMessages.map(message => message.id)).toEqual([
+      '$before-outage', '$backfill', '$after-gap',
+    ]);
+  });
+
   it('retains a successful DM when the timeline event is delayed', async () => {
     const dmCredentials = { ...creds, dmRoomMap: { '@bob:test': '!dm:test' } };
     const room = { roomId: '!dm:test', getMember: () => undefined, getMembers: () => [], getLiveTimeline: () => ({ getEvents: () => [] }) };
@@ -239,10 +261,87 @@ describe('useMatrixClient', () => {
     expect(result.current.activeMessages).toEqual([expect.objectContaining({ id: '$sent-event', content: 'hello' })]);
   });
 
+  it('rebuilds one pending message from the SDK local echo after a channel reload', async () => {
+    const localEcho = Object.assign(
+      fakeRoomMessage('~!room:example.com:txn-1', '@1:example.com', 'hello', 1_000, undefined, 'txn-1'),
+      { status: 'sending' },
+    );
+    const events: ReturnType<typeof fakeRoomMessage>[] = [];
+    const room = { roomId: '!room:example.com', getMember: () => undefined, getMembers: () => [], getLiveTimeline: () => ({ getEvents: () => events }) };
+    mockClient.getRoom.mockReturnValue(room);
+    let resolveSend!: (value: { event_id: string }) => void;
+    mockClient.sendMessage.mockImplementationOnce(() => {
+      events.push(localEcho);
+      return new Promise(resolve => { resolveSend = resolve; });
+    });
+    const { result } = renderHook(() => useMatrixClient(creds), { wrapper });
+    act(() => result.current.setActiveChannel('42'));
+    let sending!: Promise<void>;
+    act(() => { sending = result.current.sendMessage('42', 'hello'); });
+    act(() => result.current.setActiveChannel('42'));
+
+    expect(result.current.activeMessages).toEqual([
+      expect.objectContaining({ transactionId: 'txn-1', content: 'hello', pending: true }),
+    ]);
+    await act(async () => { resolveSend({ event_id: '$sent-event' }); await sending; });
+  });
+
+  it('rebuilds one accepted canonical event from the SDK-updated local echo after a channel reload', async () => {
+    const localEcho = Object.assign(
+      fakeRoomMessage('~!room:example.com:txn-1', '@1:example.com', 'hello', 1_000, undefined, 'txn-1'),
+      { status: 'sending' },
+    );
+    const events: ReturnType<typeof fakeRoomMessage>[] = [];
+    const room = { roomId: '!room:example.com', getMember: () => undefined, getMembers: () => [], getLiveTimeline: () => ({ getEvents: () => events }) };
+    mockClient.getRoom.mockReturnValue(room);
+    let resolveSend!: (value: { event_id: string }) => void;
+    mockClient.sendMessage.mockImplementationOnce(() => {
+      events.push(localEcho);
+      localEcho.getId = () => '$sent-event';
+      localEcho.status = 'sent';
+      return new Promise(resolve => { resolveSend = resolve; });
+    });
+    const { result } = renderHook(() => useMatrixClient(creds), { wrapper });
+    act(() => result.current.setActiveChannel('42'));
+    let sending!: Promise<void>;
+    act(() => { sending = result.current.sendMessage('42', 'hello'); });
+    act(() => result.current.setActiveChannel('42'));
+
+    expect(result.current.activeMessages).toEqual([
+      expect.objectContaining({ id: '$sent-event', transactionId: 'txn-1', content: 'hello' }),
+    ]);
+    await act(async () => { resolveSend({ event_id: '$sent-event' }); await sending; });
+  });
+
+  it('rebuilds one failed message from the SDK NOT_SENT local echo after a channel reload', async () => {
+    const localEcho = Object.assign(
+      fakeRoomMessage('~!room:example.com:txn-1', '@1:example.com', 'hello', 1_000, undefined, 'txn-1'),
+      { status: 'not_sent' },
+    );
+    const events: ReturnType<typeof fakeRoomMessage>[] = [];
+    const room = { roomId: '!room:example.com', getMember: () => undefined, getMembers: () => [], getLiveTimeline: () => ({ getEvents: () => events }) };
+    mockClient.getRoom.mockReturnValue(room);
+    mockClient.sendMessage.mockImplementationOnce(async () => {
+      events.push(localEcho);
+      throw new Error('offline');
+    });
+    const { result } = renderHook(() => useMatrixClient(creds), { wrapper });
+    act(() => result.current.setActiveChannel('42'));
+    await act(async () => { await expect(result.current.sendMessage('42', 'hello')).rejects.toThrow('offline'); });
+    act(() => result.current.setActiveChannel('42'));
+
+    expect(result.current.activeMessages).toEqual([
+      expect.objectContaining({ transactionId: 'txn-1', content: 'hello', pending: false, error: true }),
+    ]);
+  });
+
   it('shows failed DM sends and allows dismissal', async () => {
     const dmCredentials = { ...creds, dmRoomMap: { '@bob:test': '!dm:test' } };
-    const room = { roomId: '!dm:test', getMember: () => undefined, getMembers: () => [], getLiveTimeline: () => ({ getEvents: () => [] }) };
+    const failedEcho = { ...fakeRoomMessage('~!dm:test:txn-1', '@1:example.com', 'hello', 1000, undefined, 'txn-1'), status: 'not_sent' };
+    const events = [failedEcho];
+    const room = { roomId: '!dm:test', getMember: () => undefined, getMembers: () => [], getLiveTimeline: () => ({ getEvents: () => events }) };
     mockClient.getRoom.mockReturnValue(room);
+    mockClient.cancelPendingEvent.mockImplementation(() => { events.splice(events.indexOf(failedEcho), 1); });
     mockClient.sendMessage.mockRejectedValueOnce(new Error('offline'));
     const { result } = renderHook(() => useMatrixClient(dmCredentials), { wrapper });
     const onSync = mockClient.on.mock.calls.find(c => c[0] === 'sync')?.[1];
@@ -250,6 +349,8 @@ describe('useMatrixClient', () => {
     await act(async () => { await expect(result.current.sendDMMessage('@bob:test', 'hello')).rejects.toThrow('offline'); });
     expect(result.current.activeDmMessages).toEqual([expect.objectContaining({ content: 'hello', error: true })]);
     act(() => result.current.dismissOutgoing(result.current.activeDmMessages[0].id));
+    expect(mockClient.cancelPendingEvent).toHaveBeenCalledWith(failedEcho);
+    act(() => { result.current.setActiveChannel('42'); result.current.setActiveDmContact('@bob:test'); });
     expect(result.current.activeDmMessages).toEqual([]);
   });
 

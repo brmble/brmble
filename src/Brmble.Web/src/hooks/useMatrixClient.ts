@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { createClient, RoomEvent, RoomStateEvent, RoomMemberEvent, ClientEvent, EventType, MsgType, KnownMembership, RelationType } from 'matrix-js-sdk';
+import { createClient, RoomEvent, RoomStateEvent, RoomMemberEvent, ClientEvent, EventType, EventStatus, MsgType, KnownMembership, RelationType } from 'matrix-js-sdk';
 import type { MatrixClient, MatrixEvent, Room, RoomMember, RoomState } from 'matrix-js-sdk';
 import type { CustomCompanionCapability } from '../customCompanions/customCompanionTypes';
 import type { ChatMessage, MediaAttachment } from '../types';
@@ -885,9 +885,47 @@ export function useMatrixClient(
           const channel = activeChannelIdRef.current;
           const contact = activeDmContactIdRef.current;
           if (channel && credentials.roomMap[channel]) {
-            setActiveMessages(mergeOutgoing(channel, loadMessagesFromTimeline(client, credentials.roomMap[channel], channel, credentials.userId, reactionEventsRef, ownReactionEventIdsRef, rememberReplacementEdit, credentials.botUserId)));
+            const roomId = credentials.roomMap[channel];
+            const myVersion = ++activeRoomVersionRef.current;
+            const recovered = loadMessagesFromTimeline(client, roomId, channel, credentials.userId, reactionEventsRef, ownReactionEventIdsRef, rememberReplacementEdit, credentials.botUserId);
+            const recoveredWithOutgoing = mergeOutgoing(channel, recovered);
+            setActiveMessages(previous => {
+              if (activeRoomVersionRef.current !== myVersion || activeChannelIdRef.current !== channel) return previous;
+              return recoveredWithOutgoing.reduce(insertMessage, previous);
+            });
+            waitForRoomRef.current?.(roomId)
+              .then(room => client.scrollback(room, 50))
+              .then(() => {
+                if (activeRoomVersionRef.current !== myVersion || activeChannelIdRef.current !== channel) return;
+                const timeline = loadMessagesFromTimeline(client, roomId, channel, credentials.userId, reactionEventsRef, ownReactionEventIdsRef, rememberReplacementEdit, credentials.botUserId);
+                const timelineWithOutgoing = mergeOutgoing(channel, timeline);
+                setActiveMessages(previous => {
+                  if (activeRoomVersionRef.current !== myVersion || activeChannelIdRef.current !== channel) return previous;
+                  return timelineWithOutgoing.reduce(insertMessage, previous);
+                });
+              })
+              .catch(error => console.warn(`[Matrix] Failed to reload channel history for ${roomId}:`, error));
           } else if (contact && dmRoomMapRef.current.get(contact)) {
-            setActiveDmMessages(mergeOutgoing(contact, loadMessagesFromTimeline(client, dmRoomMapRef.current.get(contact)!, contact, credentials.userId, reactionEventsRef, ownReactionEventIdsRef, rememberReplacementEdit, credentials.botUserId)));
+            const roomId = dmRoomMapRef.current.get(contact)!;
+            const myVersion = ++activeDmVersionRef.current;
+            const recovered = loadMessagesFromTimeline(client, roomId, contact, credentials.userId, reactionEventsRef, ownReactionEventIdsRef, rememberReplacementEdit, credentials.botUserId);
+            const recoveredWithOutgoing = mergeOutgoing(contact, recovered);
+            setActiveDmMessages(previous => {
+              if (activeDmVersionRef.current !== myVersion || activeDmContactIdRef.current !== contact) return previous;
+              return recoveredWithOutgoing.reduce(insertMessage, previous);
+            });
+            waitForRoomRef.current?.(roomId)
+              .then(room => client.scrollback(room, 50))
+              .then(() => {
+                if (activeDmVersionRef.current !== myVersion || activeDmContactIdRef.current !== contact) return;
+                const timeline = loadMessagesFromTimeline(client, roomId, contact, credentials.userId, reactionEventsRef, ownReactionEventIdsRef, rememberReplacementEdit, credentials.botUserId);
+                const timelineWithOutgoing = mergeOutgoing(contact, timeline);
+                setActiveDmMessages(previous => {
+                  if (activeDmVersionRef.current !== myVersion || activeDmContactIdRef.current !== contact) return previous;
+                  return timelineWithOutgoing.reduce(insertMessage, previous);
+                });
+              })
+              .catch(error => console.warn(`[Matrix] Failed to reload DM history for ${roomId}:`, error));
           }
         }
         if (state === 'PREPARED') {
@@ -1333,11 +1371,20 @@ export function useMatrixClient(
 
   const dismissOutgoing = useCallback((id: string) => {
     for (const [key, messages] of outgoingRef.current) {
+      const dismissed = messages.find(message => message.id === id && message.error);
+      if (dismissed?.transactionId) {
+        const client = clientRef.current;
+        const roomId = credentials?.roomMap[key] ?? dmRoomMapRef.current.get(key);
+        const room = roomId ? client?.getRoom(roomId) : null;
+        const localEcho = room?.getLiveTimeline().getEvents().find(event =>
+          event.getTxnId?.() === dismissed.transactionId && event.status === EventStatus.NOT_SENT);
+        if (localEcho && client) client.cancelPendingEvent(localEcho);
+      }
       outgoingRef.current.set(key, messages.filter(message => message.id !== id || !message.error));
     }
     setActiveMessages(prev => prev.filter(message => message.id !== id || !message.error));
     setActiveDmMessages(prev => prev.filter(message => message.id !== id || !message.error));
-  }, []);
+  }, [credentials]);
 
   const fetchDMHistory = useCallback(async (targetMatrixUserId: string) => {
     const client = clientRef.current;

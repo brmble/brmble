@@ -29,7 +29,8 @@ function renderBubble(props: Partial<React.ComponentProps<typeof MessageBubble>>
 describe('MessageBubble', () => {
   it('labels messages that are still sending', () => {
     renderBubble({ pending: true });
-    expect(screen.getByRole('status')).toHaveTextContent('Sending');
+    expect(screen.getByText('Sending…')).toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 
   it('renders deleted placeholder when message is redacted', () => {
