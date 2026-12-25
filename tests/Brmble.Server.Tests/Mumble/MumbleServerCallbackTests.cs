@@ -556,6 +556,30 @@ public class MumbleServerCallbackTests
     }
 
     [TestMethod]
+    [DataRow(true, DisplayName = "connected before the capture")]
+    [DataRow(false, DisplayName = "connected after the capture")]
+    public async Task ReconcileUsers_UserDisconnectedAfterCapture_IsNotAddedBack(bool connectedBeforeCapture)
+    {
+        var events = new List<string>();
+        var channels = new ChannelMembershipService();
+        var callback = CreateCallback([RecordingHandler(events).Object], channelMembership: channels);
+        var alice = new MumbleUser("Alice", "", 42);
+        if (connectedBeforeCapture)
+            await callback.DispatchUserConnected(alice, 5);
+        var before = callback.CaptureKnownSessions();
+        if (!connectedBeforeCapture)
+            await callback.DispatchUserConnected(alice, 5);
+        await callback.DispatchUserDisconnected(alice);
+        events.Clear();
+
+        // The list was made while she was still connected.
+        await callback.ReconcileUsersAsync(before, MumbleUsers((42, "Alice", 5)));
+
+        Assert.AreEqual(0, events.Count);
+        Assert.IsFalse(channels.TryGetChannel(42, out _));
+    }
+
+    [TestMethod]
     public async Task DiscardAllSessions_LetsTheReissuedSessionIdGetATokenAgain()
     {
         var tracker = new LiveKitParticipantTracker();

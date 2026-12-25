@@ -24,6 +24,8 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
     private readonly ISpectatorLifecycle _spectators;
     private readonly ILogger<MumbleServerCallback> _logger;
     private readonly ConcurrentDictionary<int, MumbleUser> _knownUsers = new();
+    // Sessions that ended since the last CaptureKnownSessions.
+    private readonly ConcurrentDictionary<int, string> _departedSinceCapture = new();
     // Connected sessions whose identity could not be established yet; retried on reconciliation.
     private readonly ConcurrentDictionary<int, byte> _unidentifiedSessions = new();
     private MumbleServer.ServerPrx? _serverProxy;
@@ -190,6 +192,7 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
 
     public async Task DispatchUserDisconnected(MumbleUser user)
     {
+        _departedSinceCapture[user.SessionId] = user.Name;
         _knownUsers.TryRemove(user.SessionId, out _);
         _unidentifiedSessions.TryRemove(user.SessionId, out _);
         IReadOnlyList<string> stoppedRooms = [];
@@ -384,11 +387,14 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
 
     /// <summary>The sessions we currently believe are connected, for <see cref="ReconcileUsersAsync"/>.</summary>
     internal IReadOnlyDictionary<int, KnownSession> CaptureKnownSessions()
-        => _knownUsers.ToDictionary(
+    {
+        _departedSinceCapture.Clear();
+        return _knownUsers.ToDictionary(
             entry => entry.Key,
             entry => new KnownSession(
                 entry.Value,
                 _channelMembership.TryGetChannel(entry.Key, out var channelId) ? channelId : null));
+    }
 
     /// <summary>
     /// Replays whatever callbacks we missed, by comparing Mumble's user list with our own.
@@ -413,6 +419,11 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
 
         await Task.WhenAll(users.Values.Select(state =>
         {
+            // The list can still show a user whose disconnect we have already handled. The name
+            // tells that apart from a recycled session id, whose old owner was removed above.
+            if (_departedSinceCapture.TryGetValue(state.session, out var departed) && departed == state.name)
+                return Task.CompletedTask;
+
             if (!_knownUsers.ContainsKey(state.session))
                 return SafeDispatch(
                     () => DispatchUserConnected(ToMumbleUser(state), state.channel), nameof(ReconcileUsersAsync));
