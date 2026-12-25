@@ -34,11 +34,15 @@ public class SessionMappingHandler : IMumbleEventHandler
         if (dbUser is null) return;
         var companionId = await _userRepository.GetCompanionId(dbUser.Id);
 
-        _activeSessions.TrackMumbleName(user.Name, user.CertHash);
         // A registered WebSocket proves true. Nothing proves false here: after a restart
         // _activeSessions is empty, so "not active" only means "not known yet". Publishing
         // false would assert something we cannot know, and clients would believe it.
         bool? isBrmbleClient = _activeSessions.IsBrmbleClient(user.CertHash) ? true : null;
+
+        // The name is tracked as active again for a known Brmble client: the disconnect of its
+        // previous session untracks the name, and can be processed after the client has already
+        // re-authenticated. Left untracked, its messages would be relayed as an OG client's.
+        _activeSessions.TrackMumbleName(user.Name, user.CertHash, active: isBrmbleClient == true);
 
         var wire = CompanionWireSelection.FromPersisted(companionId);
         var mappingAdded = false;

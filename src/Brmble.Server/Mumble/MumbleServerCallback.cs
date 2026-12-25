@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Brmble.Server.Auth;
 using Brmble.Server.Events;
 using Brmble.Server.Games;
@@ -22,6 +23,7 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
     private readonly IPaintParticipationLifecycle _paintParticipation;
     private readonly ISpectatorLifecycle _spectators;
     private readonly ILogger<MumbleServerCallback> _logger;
+    private readonly ConcurrentDictionary<int, MumbleUser> _knownUsers = new();
     private MumbleServer.ServerPrx? _serverProxy;
 
     public MumbleServerCallback(
@@ -135,6 +137,7 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
 
     public async Task DispatchUserConnected(MumbleUser user, int? initialChannelId = null)
     {
+        _knownUsers[user.SessionId] = user;
         _sessionMapping.SetNameForSession(user.Name, user.SessionId);
 
         if (initialChannelId.HasValue)
@@ -170,6 +173,7 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
 
     public async Task DispatchUserDisconnected(MumbleUser user)
     {
+        _knownUsers.TryRemove(user.SessionId, out _);
         IReadOnlyList<string> stoppedRooms = [];
 
         // Ahead of every destructive step below: the session mapping and channel membership
@@ -360,9 +364,65 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
     public Task DispatchChannelRenamed(MumbleChannel channel)
         => Task.WhenAll(_handlers.Select(h => h.OnChannelRenamed(channel)));
 
-    public Task DispatchExistingUsersSnapshot(IReadOnlyDictionary<int, MumbleServer.User> users)
-        => Task.WhenAll(users.Values.Select(state =>
-            DispatchUserConnected(ToMumbleUser(state), state.channel)));
+    /// <summary>The sessions we currently believe are connected, for <see cref="ReconcileUsersAsync"/>.</summary>
+    internal IReadOnlyDictionary<int, KnownSession> CaptureKnownSessions()
+        => _knownUsers.ToDictionary(
+            entry => entry.Key,
+            entry => new KnownSession(
+                entry.Value,
+                _channelMembership.TryGetChannel(entry.Key, out var channelId) ? channelId : null));
+
+    /// <summary>
+    /// Replays whatever callbacks we missed, by comparing Mumble's user list with our own.
+    /// </summary>
+    /// <param name="before">
+    /// Our sessions as captured BEFORE <paramref name="users"/> was requested. Callbacks keep
+    /// arriving while the list is in flight, so only a session we already knew by then and that
+    /// has not changed since can be called stale: one that connected or moved in the meantime is
+    /// newer than the list, and correcting it would tear down a live session.
+    /// </param>
+    /// <param name="users">Mumble's connected users, by session id.</param>
+    internal async Task ReconcileUsersAsync(
+        IReadOnlyDictionary<int, KnownSession> before,
+        IReadOnlyDictionary<int, MumbleServer.User> users)
+    {
+        // Departures first: a recycled session id has to be released before its new owner is added.
+        await Task.WhenAll(before
+            .Where(entry => !users.TryGetValue(entry.Key, out var state) || state.name != entry.Value.User.Name)
+            .Where(entry => _knownUsers.TryGetValue(entry.Key, out var current) && current == entry.Value.User)
+            .Select(entry => SafeDispatch(
+                () => DispatchUserDisconnected(entry.Value.User), nameof(ReconcileUsersAsync))));
+
+        await Task.WhenAll(users.Values.Select(state =>
+        {
+            if (!_knownUsers.ContainsKey(state.session))
+                return SafeDispatch(
+                    () => DispatchUserConnected(ToMumbleUser(state), state.channel), nameof(ReconcileUsersAsync));
+
+            var moved = before.TryGetValue(state.session, out var known)
+                && known.ChannelId != state.channel
+                && _channelMembership.TryGetChannel(state.session, out var currentChannel)
+                && currentChannel == known.ChannelId;
+            return moved
+                ? SafeDispatch(
+                    () => DispatchUserStateChanged(ToMumbleUser(state), state.channel), nameof(ReconcileUsersAsync))
+                : Task.CompletedTask;
+        }));
+    }
+
+    /// <summary>
+    /// Ends every session we know about because the Mumble server that issued them is gone.
+    /// </summary>
+    internal Task DiscardAllSessionsAsync()
+        => Task.WhenAll(_knownUsers.Values.Select(user => SafeDispatch(async () =>
+        {
+            await DispatchUserDisconnected(user);
+            // A restarted Mumble hands out session ids from the start again, so the revocation
+            // marker left by the old session would refuse tokens to the id's next owner.
+            _liveKitParticipantTracker.ClearSessionRevoking(user.SessionId);
+        }, nameof(DiscardAllSessionsAsync))));
+
+    internal sealed record KnownSession(MumbleUser User, int? ChannelId);
 
     private async Task<MumbleUser> TryResolveCertAsync(MumbleUser user)
     {

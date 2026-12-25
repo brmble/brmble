@@ -51,6 +51,18 @@ public sealed class LiveKitParticipantTracker
         }
     }
 
+    /// <summary>
+    /// Lifts the marker set by <see cref="MarkSessionRevoking"/>. Only for when the session id
+    /// is about to be issued to a different session.
+    /// </summary>
+    public void ClearSessionRevoking(int sessionId)
+    {
+        lock (_lock)
+        {
+            _revokingSessions.TryRemove(sessionId, out _);
+        }
+    }
+
     public void MarkSessionRoom(int sessionId, string roomName, DateTimeOffset? now = null)
     {
         lock (_lock)
