@@ -378,14 +378,14 @@ public class MumbleServerCallbackTests
     }
 
     [TestMethod]
-    public async Task DispatchExistingUsersSnapshot_ReplaysConnectedUsersWithChannels()
+    public async Task ReconcileUsers_ReplaysConnectedUsersWithChannels()
     {
         var handler = new Mock<IMumbleEventHandler>();
         handler.Setup(h => h.OnUserConnected(It.IsAny<MumbleUser>())).Returns(Task.CompletedTask);
         var channelMembership = new Mock<IChannelMembershipService>();
         var callback = CreateCallback([handler.Object], channelMembership: channelMembership.Object);
 
-        await callback.DispatchExistingUsersSnapshot(new Dictionary<int, MumbleServer.User>
+        await callback.ReconcileUsersAsync(callback.CaptureKnownSessions(), new Dictionary<int, MumbleServer.User>
         {
             { 42, new MumbleServer.User([]) { name = "Alice", session = 42, channel = 5 } },
             { 43, new MumbleServer.User([]) { name = "Bob", session = 43, channel = 6 } }
@@ -395,6 +395,204 @@ public class MumbleServerCallbackTests
         handler.Verify(h => h.OnUserConnected(new MumbleUser("Bob", string.Empty, 43)), Times.Once);
         channelMembership.Verify(cm => cm.Update(42, 5), Times.Once);
         channelMembership.Verify(cm => cm.Update(43, 6), Times.Once);
+    }
+
+    private static Dictionary<int, MumbleServer.User> MumbleUsers(params (int Session, string Name, int Channel)[] users)
+        => users.ToDictionary(
+            u => u.Session,
+            u => new MumbleServer.User([]) { name = u.Name, session = u.Session, channel = u.Channel });
+
+    private static Mock<IMumbleEventHandler> RecordingHandler(List<string> events)
+    {
+        var handler = new Mock<IMumbleEventHandler>();
+        handler.Setup(h => h.OnUserConnected(It.IsAny<MumbleUser>()))
+            .Callback((MumbleUser u) => events.Add($"+{u.Name}")).Returns(Task.CompletedTask);
+        handler.Setup(h => h.OnUserDisconnected(It.IsAny<MumbleUser>()))
+            .Callback((MumbleUser u) => events.Add($"-{u.Name}")).Returns(Task.CompletedTask);
+        return handler;
+    }
+
+    [TestMethod]
+    public async Task ReconcileUsers_UnchangedUsers_DispatchesNothing()
+    {
+        var events = new List<string>();
+        var spectators = new Mock<ISpectatorLifecycle>();
+        var callback = CreateCallback([RecordingHandler(events).Object],
+            channelMembership: new ChannelMembershipService(), spectators: spectators.Object);
+        await callback.DispatchUserConnected(new MumbleUser("Alice", "", 42), 5);
+        events.Clear();
+
+        await callback.ReconcileUsersAsync(callback.CaptureKnownSessions(), MumbleUsers((42, "Alice", 5)));
+
+        Assert.AreEqual(0, events.Count);
+        spectators.VerifyNoOtherCalls();
+    }
+
+    [TestMethod]
+    public async Task ReconcileUsers_MissedDisconnect_RemovesUser()
+    {
+        var events = new List<string>();
+        var channels = new ChannelMembershipService();
+        var callback = CreateCallback([RecordingHandler(events).Object], channelMembership: channels);
+        await callback.DispatchUserConnected(new MumbleUser("Alice", "", 42), 5);
+        events.Clear();
+
+        await callback.ReconcileUsersAsync(callback.CaptureKnownSessions(), MumbleUsers());
+
+        CollectionAssert.AreEqual(new[] { "-Alice" }, events);
+        Assert.IsFalse(channels.TryGetChannel(42, out _));
+    }
+
+    [TestMethod]
+    public async Task ReconcileUsers_RecycledSessionId_RemovesOldUserBeforeAddingNew()
+    {
+        var events = new List<string>();
+        var callback = CreateCallback([RecordingHandler(events).Object],
+            channelMembership: new ChannelMembershipService());
+        await callback.DispatchUserConnected(new MumbleUser("Alice", "", 42), 5);
+        events.Clear();
+
+        await callback.ReconcileUsersAsync(callback.CaptureKnownSessions(), MumbleUsers((42, "Bob", 5)));
+
+        CollectionAssert.AreEqual(new[] { "-Alice", "+Bob" }, events);
+    }
+
+    [TestMethod]
+    public async Task ReconcileUsers_MissedChannelMove_UpdatesChannel()
+    {
+        var channels = new ChannelMembershipService();
+        var callback = CreateCallback([], channelMembership: channels);
+        await callback.DispatchUserConnected(new MumbleUser("Alice", "", 42), 5);
+
+        await callback.ReconcileUsersAsync(callback.CaptureKnownSessions(), MumbleUsers((42, "Alice", 6)));
+
+        Assert.IsTrue(channels.TryGetChannel(42, out var channel));
+        Assert.AreEqual(6, channel);
+    }
+
+    [TestMethod]
+    public async Task ReconcileUsers_UserConnectedAfterCapture_IsKept()
+    {
+        var events = new List<string>();
+        var callback = CreateCallback([RecordingHandler(events).Object],
+            channelMembership: new ChannelMembershipService());
+        var before = callback.CaptureKnownSessions();
+        await callback.DispatchUserConnected(new MumbleUser("Alice", "", 42), 5);
+        events.Clear();
+
+        await callback.ReconcileUsersAsync(before, MumbleUsers());
+
+        Assert.AreEqual(0, events.Count);
+    }
+
+    [TestMethod]
+    public async Task ReconcileUsers_UserMovedAfterCapture_KeepsNewerChannel()
+    {
+        var channels = new ChannelMembershipService();
+        var callback = CreateCallback([], channelMembership: channels);
+        await callback.DispatchUserConnected(new MumbleUser("Alice", "", 42), 5);
+        var before = callback.CaptureKnownSessions();
+        await callback.DispatchUserStateChanged(new MumbleUser("Alice", "", 42), 6);
+
+        // A list from before the move, but after an earlier one we had not seen either.
+        await callback.ReconcileUsersAsync(before, MumbleUsers((42, "Alice", 4)));
+
+        Assert.IsTrue(channels.TryGetChannel(42, out var channel));
+        Assert.AreEqual(6, channel);
+    }
+
+    [TestMethod]
+    public async Task ReconcileUsers_CertificateLookupFailedEarlier_IdentifiesUserOnceItSucceeds()
+    {
+        var hashes = new List<string>();
+        var handler = new Mock<IMumbleEventHandler>();
+        handler.Setup(h => h.OnUserConnected(It.IsAny<MumbleUser>()))
+            .Callback((MumbleUser u) => hashes.Add(u.CertHash)).Returns(Task.CompletedTask);
+        var callback = CreateCallback([handler.Object], channelMembership: new ChannelMembershipService());
+        var proxy = new Mock<MumbleServer.ServerPrx>();
+        proxy.SetupSequence(p => p.getCertificateListAsync(42, It.IsAny<Dictionary<string, string>?>(),
+                It.IsAny<IProgress<bool>?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("transient"))
+            .ReturnsAsync([[1, 2, 3]]);
+        callback.SetServerProxy(proxy.Object);
+        var users = MumbleUsers((42, "Alice", 5));
+
+        for (var poll = 0; poll < 3; poll++)
+            await callback.ReconcileUsersAsync(callback.CaptureKnownSessions(), users);
+
+        CollectionAssert.AreEqual(new[] { "", CertificateHasher.HashDer([1, 2, 3]) }, hashes);
+    }
+
+    [TestMethod]
+    public async Task ReconcileUsers_ConnectHandlerFailedEarlier_IsRetriedUntilItSucceeds()
+    {
+        var handler = new Mock<IMumbleEventHandler>();
+        handler.SetupSequence(h => h.OnUserConnected(It.IsAny<MumbleUser>()))
+            .ThrowsAsync(new InvalidOperationException("transient"))
+            .Returns(Task.CompletedTask);
+        var callback = CreateCallback([handler.Object], channelMembership: new ChannelMembershipService());
+        var users = MumbleUsers((42, "Alice", 5));
+
+        for (var poll = 0; poll < 3; poll++)
+            await callback.ReconcileUsersAsync(callback.CaptureKnownSessions(), users);
+
+        handler.Verify(h => h.OnUserConnected(It.IsAny<MumbleUser>()), Times.Exactly(2));
+    }
+
+    [TestMethod]
+    public async Task DiscardAllSessions_AlsoReleasesIdsOfSessionsThatEndedBeforeTheRestart()
+    {
+        var tracker = new LiveKitParticipantTracker();
+        var callback = CreateCallback([], channelMembership: new ChannelMembershipService(),
+            liveKitParticipantTracker: tracker);
+        var alice = new MumbleUser("Alice", "", 1);
+        await callback.DispatchUserConnected(alice, 5);
+        await callback.DispatchUserDisconnected(alice);
+
+        await callback.DiscardAllSessionsAsync();
+
+        Assert.IsTrue(tracker.TryUpsert(new LiveKitParticipantRecord(
+            "channel-5", "@bob:test", 2, 1, LiveKitAccessMode.Publish, DateTimeOffset.UtcNow.AddMinutes(5))));
+    }
+
+    [TestMethod]
+    [DataRow(true, DisplayName = "connected before the capture")]
+    [DataRow(false, DisplayName = "connected after the capture")]
+    public async Task ReconcileUsers_UserDisconnectedAfterCapture_IsNotAddedBack(bool connectedBeforeCapture)
+    {
+        var events = new List<string>();
+        var channels = new ChannelMembershipService();
+        var callback = CreateCallback([RecordingHandler(events).Object], channelMembership: channels);
+        var alice = new MumbleUser("Alice", "", 42);
+        if (connectedBeforeCapture)
+            await callback.DispatchUserConnected(alice, 5);
+        var before = callback.CaptureKnownSessions();
+        if (!connectedBeforeCapture)
+            await callback.DispatchUserConnected(alice, 5);
+        await callback.DispatchUserDisconnected(alice);
+        events.Clear();
+
+        // The list was made while she was still connected.
+        await callback.ReconcileUsersAsync(before, MumbleUsers((42, "Alice", 5)));
+
+        Assert.AreEqual(0, events.Count);
+        Assert.IsFalse(channels.TryGetChannel(42, out _));
+    }
+
+    [TestMethod]
+    public async Task DiscardAllSessions_LetsTheReissuedSessionIdGetATokenAgain()
+    {
+        var tracker = new LiveKitParticipantTracker();
+        var channels = new ChannelMembershipService();
+        var callback = CreateCallback([], channelMembership: channels, liveKitParticipantTracker: tracker);
+        await callback.DispatchUserConnected(new MumbleUser("Alice", "", 1), 5);
+
+        await callback.DiscardAllSessionsAsync();
+
+        Assert.IsFalse(channels.TryGetChannel(1, out _));
+        Assert.AreEqual(0, callback.CaptureKnownSessions().Count);
+        Assert.IsTrue(tracker.TryUpsert(new LiveKitParticipantRecord(
+            "channel-5", "@bob:test", 2, 1, LiveKitAccessMode.Publish, DateTimeOffset.UtcNow.AddMinutes(5))));
     }
 
     [TestMethod]

@@ -51,6 +51,19 @@ public sealed class LiveKitParticipantTracker
         }
     }
 
+    /// <summary>
+    /// Drops every per-session marker. Only for when all session ids seen so far are void
+    /// because Mumble restarted and hands them out from the start again.
+    /// </summary>
+    public void ClearSessionMarkers()
+    {
+        lock (_lock)
+        {
+            _revokingSessions.Clear();
+            _sessionRooms.Clear();
+        }
+    }
+
     public void MarkSessionRoom(int sessionId, string roomName, DateTimeOffset? now = null)
     {
         lock (_lock)

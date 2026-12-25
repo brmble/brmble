@@ -70,6 +70,17 @@ public class SessionMappingHandlerTests
     }
 
     [TestMethod]
+    public async Task OnUserConnected_WithKnownActiveBrmbleCert_TracksNameAsActive()
+    {
+        await _repo.Insert("abc123", "Alice");
+        _activeSessions.Setup(s => s.IsBrmbleClient("abc123")).Returns(true);
+
+        await _handler.OnUserConnected(new MumbleUser("Alice", "abc123", 1));
+
+        _activeSessions.Verify(s => s.TrackMumbleName("Alice", "abc123", true), Times.Once);
+    }
+
+    [TestMethod]
     public async Task OnUserConnected_WithKnownActiveBrmbleCert_PersistsBrmbleStatusInMapping()
     {
         var user = await _repo.Insert("abc123", "Alice");
