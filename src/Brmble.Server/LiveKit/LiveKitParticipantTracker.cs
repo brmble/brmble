@@ -52,14 +52,15 @@ public sealed class LiveKitParticipantTracker
     }
 
     /// <summary>
-    /// Lifts the marker set by <see cref="MarkSessionRevoking"/>. Only for when the session id
-    /// is about to be issued to a different session.
+    /// Drops every per-session marker. Only for when all session ids seen so far are void
+    /// because Mumble restarted and hands them out from the start again.
     /// </summary>
-    public void ClearSessionRevoking(int sessionId)
+    public void ClearSessionMarkers()
     {
         lock (_lock)
         {
-            _revokingSessions.TryRemove(sessionId, out _);
+            _revokingSessions.Clear();
+            _sessionRooms.Clear();
         }
     }
 

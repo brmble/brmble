@@ -440,14 +440,16 @@ public class MumbleServerCallback : MumbleServer.ServerCallbackDisp_
     /// <summary>
     /// Ends every session we know about because the Mumble server that issued them is gone.
     /// </summary>
-    internal Task DiscardAllSessionsAsync()
-        => Task.WhenAll(_knownUsers.Values.Select(user => SafeDispatch(async () =>
-        {
-            await DispatchUserDisconnected(user);
-            // A restarted Mumble hands out session ids from the start again, so the revocation
-            // marker left by the old session would refuse tokens to the id's next owner.
-            _liveKitParticipantTracker.ClearSessionRevoking(user.SessionId);
-        }, nameof(DiscardAllSessionsAsync))));
+    internal async Task DiscardAllSessionsAsync()
+    {
+        await Task.WhenAll(_knownUsers.Values.Select(user => SafeDispatch(
+            () => DispatchUserDisconnected(user), nameof(DiscardAllSessionsAsync))));
+
+        // A restarted Mumble hands out session ids from the start again, so a revocation marker
+        // left by an old session would refuse tokens to the id's next owner. That includes
+        // sessions that ended shortly before the restart, which are no longer known here.
+        _liveKitParticipantTracker.ClearSessionMarkers();
+    }
 
     internal sealed record KnownSession(MumbleUser User, int? ChannelId);
 

@@ -540,6 +540,22 @@ public class MumbleServerCallbackTests
     }
 
     [TestMethod]
+    public async Task DiscardAllSessions_AlsoReleasesIdsOfSessionsThatEndedBeforeTheRestart()
+    {
+        var tracker = new LiveKitParticipantTracker();
+        var callback = CreateCallback([], channelMembership: new ChannelMembershipService(),
+            liveKitParticipantTracker: tracker);
+        var alice = new MumbleUser("Alice", "", 1);
+        await callback.DispatchUserConnected(alice, 5);
+        await callback.DispatchUserDisconnected(alice);
+
+        await callback.DiscardAllSessionsAsync();
+
+        Assert.IsTrue(tracker.TryUpsert(new LiveKitParticipantRecord(
+            "channel-5", "@bob:test", 2, 1, LiveKitAccessMode.Publish, DateTimeOffset.UtcNow.AddMinutes(5))));
+    }
+
+    [TestMethod]
     public async Task DiscardAllSessions_LetsTheReissuedSessionIdGetATokenAgain()
     {
         var tracker = new LiveKitParticipantTracker();
